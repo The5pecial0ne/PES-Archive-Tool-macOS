@@ -4,7 +4,8 @@
 #
 #   dist/<runtime>/GzsTool        command line tool for .fpk / .fpkd (and .dat, .pftxs, .sbp) archives
 #   dist/<runtime>/FoxTool        command line tool for .fox2 files (and the other Fox Engine xml formats)
-#   dist/PES Archive Tool.app     a window to drop files onto, with both tools inside
+#   dist/<runtime>/StadiumIdTool  command line tool that gives a whole stadium a new stadium ID
+#   dist/PES Archive Tool.app     a window to drop files onto, with all three tools inside
 #
 #   ./build-macos.sh              build for this Mac (Apple Silicon or Intel)
 #   ./build-macos.sh osx-x64      build just the command line tools for the other architecture
@@ -26,7 +27,7 @@ esac
 RID="${1:-$default_rid}"
 REPO="$PWD"
 OUT="dist/$RID"
-TOOLS="GzsTool FoxTool"
+TOOLS="GzsTool FoxTool StadiumIdTool"
 
 # The installer puts dotnet in /usr/local/share/dotnet, which isn't always on the PATH.
 if ! command -v dotnet >/dev/null 2>&1; then
@@ -65,9 +66,10 @@ fi
 
 GZSTOOL="$REPO/$OUT/GzsTool"
 FOXTOOL="$REPO/$OUT/FoxTool"
+STADIUMIDTOOL="$REPO/$OUT/StadiumIdTool"
 
 # Apple Silicon refuses to run unsigned binaries. The SDK normally signs for us; this is the safety net.
-for binary in "$GZSTOOL" "$FOXTOOL"; do
+for binary in "$GZSTOOL" "$FOXTOOL" "$STADIUMIDTOOL"; do
   if ! codesign -v "$binary" >/dev/null 2>&1; then
     codesign --force --sign - "$binary"
   fi
@@ -76,7 +78,7 @@ done
 echo
 echo "==> Built: $REPO/$OUT"
 echo "    $flavour"
-file "$GZSTOOL" "$FOXTOOL" | sed 's/^/    /'
+file "$GZSTOOL" "$FOXTOOL" "$STADIUMIDTOOL" | sed 's/^/    /'
 
 # A build for the other architecture can't be exercised here, so stop at this point.
 if [ "$RID" != "$default_rid" ]; then
@@ -103,7 +105,7 @@ if command -v swiftc >/dev/null 2>&1; then
       macos/GzsToolApp/main.swift -o "$APP/Contents/MacOS/PESArchiveTool"; then
     cp macos/GzsToolApp/Info.plist "$APP/Contents/Info.plist"
     # The app looks for the tools and their dictionaries in its own Resources folder.
-    cp "$GZSTOOL" "$FOXTOOL" "$OUT"/*_dictionary.txt "$APP/Contents/Resources/"
+    cp "$GZSTOOL" "$FOXTOOL" "$STADIUMIDTOOL" "$OUT"/*_dictionary.txt "$APP/Contents/Resources/"
     cp macos/GzsToolApp/AppIcon.icns "$APP/Contents/Resources/"
     codesign --force --sign - "$APP"
     # Finder holds on to old icons; a fresh timestamp makes it look again.
@@ -158,6 +160,17 @@ XML
   "$GZSTOOL" demo.fpk > /dev/null
   diff -r demo_fpk.original demo_fpk
   echo "    fpk          ok"
+
+  # --- a "locked" fpk: the first name's stored length is raised from 22 to 64 so it runs on into
+  #     the next name. It must still unpack, and repacking must write the true length again. ---
+  cp demo.fpk locked.fpk
+  printf '\100' | dd of=locked.fpk bs=1 seek=$((0x48)) conv=notrunc 2>/dev/null
+  [ "$(od -An -t u4 -j $((0x48)) -N 4 locked.fpk | tr -d ' ')" = "64" ]
+  "$GZSTOOL" locked.fpk > /dev/null
+  diff -r demo_fpk.original locked_fpk
+  "$GZSTOOL" locked.fpk.xml > /dev/null
+  [ "$(od -An -t u4 -j $((0x48)) -N 4 locked.fpk | tr -d ' ')" = "22" ]
+  echo "    locked fpk   ok"
 
   # --- dat (qar): both format versions, one plain entry and one zlib-compressed entry each ---
   for version in 1 2; do
@@ -221,6 +234,38 @@ XML
   "$FOXTOOL" demo.fox2.xml >> fox.log
   cmp first.fox2 demo.fox2
   echo "    fox2         ok"
+
+  # --- stadium ID: a tiny two-part stadium goes from st001 to st042 ---
+  mkdir -p "mini/Asset/model/bg/st001/#Win/st001_fpkd/Assets/pes16/model/bg/st001" "mini/common/bg/model/bg/tv/st001"
+  sed 's|hello from FoxTool on macOS|/Assets/pes16/model/bg/st001/scenes/center.fmdl|' demo.fox2.xml \
+    > "mini/Asset/model/bg/st001/#Win/st001_fpkd/Assets/pes16/model/bg/st001/st001_modelset.fox2.xml"
+  "$FOXTOOL" "mini/Asset/model/bg/st001/#Win/st001_fpkd/Assets/pes16/model/bg/st001/st001_modelset.fox2.xml" >> fox.log
+  rm "mini/Asset/model/bg/st001/#Win/st001_fpkd/Assets/pes16/model/bg/st001/st001_modelset.fox2.xml"
+  cat > "mini/Asset/model/bg/st001/#Win/st001.fpkd.xml" <<'XML'
+<?xml version="1.0"?>
+<ArchiveFile xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="FpkFile" Name="st001.fpkd" FpkType="Fpkd">
+  <Entries>
+    <Entry FilePath="/Assets/pes16/model/bg/st001/st001_modelset.fox2" />
+  </Entries>
+  <References />
+</ArchiveFile>
+XML
+  "$GZSTOOL" "mini/Asset/model/bg/st001/#Win/st001.fpkd.xml" > /dev/null
+  rm -r "mini/Asset/model/bg/st001/#Win/st001.fpkd.xml" "mini/Asset/model/bg/st001/#Win/st001_fpkd"
+  printf '<stadiumtvcondition>\n  <tv_condition pattern="tv_template_st001_basic" />\n</stadiumtvcondition>\n' \
+    > "mini/common/bg/model/bg/tv/st001/tv_condition.xml"
+  "$STADIUMIDTOOL" mini st042 > idtool.log
+  # The original stays as it was...
+  [ -f "mini/Asset/model/bg/st001/#Win/st001.fpkd" ]
+  # ...and the copy has the new ID in its names, its loose xml and inside the packed scene file.
+  [ -f "mini st042/Asset/model/bg/st042/#Win/st042.fpkd" ]
+  grep -q "tv_template_st042_basic" "mini st042/common/bg/model/bg/tv/st042/tv_condition.xml"
+  "$GZSTOOL" "mini st042/Asset/model/bg/st042/#Win/st042.fpkd" > /dev/null
+  "$FOXTOOL" "mini st042/Asset/model/bg/st042/#Win/st042_fpkd/Assets/pes16/model/bg/st042/st042_modelset.fox2" >> fox.log
+  grep -q "/bg/st042/scenes/center.fmdl" "mini st042/Asset/model/bg/st042/#Win/st042_fpkd/Assets/pes16/model/bg/st042/st042_modelset.fox2.xml"
+  # (Written as a test of empty output, because set -e ignores a failing "! grep".)
+  [ -z "$(grep -rl "st001" "mini st042")" ]
+  echo "    stadium ID   ok"
 )
 status=$?
 set -e
@@ -230,10 +275,15 @@ if [ "$status" -eq 0 ]; then
   echo "==> All good."
   echo "    Command line:  $OUT/GzsTool path/to/file.fpk"
   echo "                   $OUT/FoxTool path/to/file.fox2"
+  echo "                   $OUT/StadiumIdTool path/to/stadium st041"
   if [ "$app_built" = "yes" ]; then
     echo "    Drop window:   open \"$APP\""
   fi
 else
+  if [ -s "$WORK/idtool.log" ]; then
+    echo "    StadiumIdTool said:"
+    sed 's/^/      /' "$WORK/idtool.log"
+  fi
   if [ -s "$WORK/fox.log" ]; then
     echo "    FoxTool said:"
     sed 's/^/      /' "$WORK/fox.log"
