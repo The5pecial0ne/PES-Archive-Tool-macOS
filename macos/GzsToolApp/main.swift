@@ -10,6 +10,10 @@
 //
 // Every drop does exactly what `GzsTool some_file` or `FoxTool some_file` would do in a terminal.
 //
+// "Change Stadium ID…" (button and File menu) runs a third tool, StadiumIdTool, on a whole
+// stadium folder: it writes a copy of the stadium with a new ID (st009 -> st041) next to the
+// original.
+//
 // The whole app lives in this one file so it can be built with a plain `swiftc`
 // call (see build-macos.sh). No Xcode project needed.
 //
@@ -45,9 +49,9 @@ enum Tool {
     static let archiveExtensions: Set<String> = ["fpk", "fpkd"]
     static let foxExtensions: Set<String> = ["fox2"]
 
-    /// Both command line tools travel inside the app bundle (Contents/Resources),
+    /// The command line tools travel inside the app bundle (Contents/Resources),
     /// together with their dictionary files.
-    static let binaryNames = ["GzsTool", "FoxTool"]
+    static let binaryNames = ["GzsTool", "FoxTool", "StadiumIdTool"]
 
     static func binary(named name: String) -> URL? {
         return Bundle.main.url(forResource: name, withExtension: nil)
@@ -100,6 +104,24 @@ enum Tool {
             }
         }
         return list
+    }
+
+    /// "st" followed by three digits, like st009.
+    static func isStadiumID(_ text: String) -> Bool {
+        return text.count == 5 && text.hasPrefix("st")
+            && text.dropFirst(2).allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// The stadium IDs found in a released stadium folder: the stNNN folders in Asset/model/bg.
+    static func stadiumIDs(in folder: URL) -> [String] {
+        let bg = folder.appendingPathComponent("Asset", isDirectory: true)
+            .appendingPathComponent("model", isDirectory: true)
+            .appendingPathComponent("bg", isDirectory: true)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: bg.path) else { return [] }
+        let ids = names
+            .filter { isStadiumID($0.lowercased()) && isFolder(bg.appendingPathComponent($0, isDirectory: true)) }
+            .map { $0.lowercased() }
+        return Array(Set(ids)).sorted()
     }
 
     /// GzsTool pairs "stadium.fpk" with the folder "stadium_fpk" right next to it.
@@ -320,6 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let statusLabel = NSTextField(labelWithString: "Ready")
     private let spinner = NSProgressIndicator()
     private let revealCheckbox = NSButton(checkboxWithTitle: "Show in Finder when done", target: nil, action: nil)
+    private let changeIDButton = NSButton(title: "Change Stadium ID…", target: nil, action: nil)
 
     /// Jobs run one after another, away from the main thread, so the window stays responsive.
     private let workQueue = DispatchQueue(label: "pesarchivetool.jobs")
@@ -375,6 +398,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let openItem = NSMenuItem(title: "Open…", action: #selector(chooseFiles), keyEquivalent: "o")
         openItem.target = self
         fileMenu.addItem(openItem)
+        let changeIDItem = NSMenuItem(title: "Change Stadium ID…", action: #selector(changeStadiumID), keyEquivalent: "i")
+        changeIDItem.keyEquivalentModifierMask = [.command, .shift]
+        changeIDItem.target = self
+        fileMenu.addItem(changeIDItem)
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileItem.submenu = fileMenu
         mainMenu.addItem(fileItem)
@@ -409,6 +436,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         revealCheckbox.action = #selector(revealChoiceChanged)
         revealCheckbox.state = UserDefaults.standard.bool(forKey: AppDelegate.revealKey) ? .on : .off
 
+        changeIDButton.target = self
+        changeIDButton.action = #selector(changeStadiumID)
+        changeIDButton.bezelStyle = .rounded
+        changeIDButton.controlSize = .small
+
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .right
 
@@ -416,7 +448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
 
-        let views: [NSView] = [dropView, scrollView, revealCheckbox, statusLabel, spinner]
+        let views: [NSView] = [dropView, scrollView, revealCheckbox, changeIDButton, statusLabel, spinner]
         for view in views {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
@@ -436,12 +468,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             revealCheckbox.leadingAnchor.constraint(equalTo: dropView.leadingAnchor),
             revealCheckbox.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
 
+            changeIDButton.centerYAnchor.constraint(equalTo: revealCheckbox.centerYAnchor),
+            changeIDButton.leadingAnchor.constraint(equalTo: revealCheckbox.trailingAnchor, constant: 16),
+
             statusLabel.centerYAnchor.constraint(equalTo: revealCheckbox.centerYAnchor),
             statusLabel.trailingAnchor.constraint(equalTo: dropView.trailingAnchor),
 
             spinner.centerYAnchor.constraint(equalTo: revealCheckbox.centerYAnchor),
             spinner.trailingAnchor.constraint(equalTo: statusLabel.leadingAnchor, constant: -6),
-            spinner.leadingAnchor.constraint(greaterThanOrEqualTo: revealCheckbox.trailingAnchor, constant: 12)
+            spinner.leadingAnchor.constraint(greaterThanOrEqualTo: changeIDButton.trailingAnchor, constant: 12)
         ])
 
         window.center()
@@ -466,6 +501,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if response == .OK {
                 self?.handle(panel.urls)
             }
+        }
+    }
+
+    // MARK: Changing a stadium's ID
+
+    @objc private func changeStadiumID() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose the stadium folder, the one that holds \"Asset\" and \"common\""
+        panel.prompt = "Choose"
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let folder = panel.url else { return }
+            // Let the sheet finish closing before the next one opens.
+            DispatchQueue.main.async { self?.askForNewID(for: folder) }
+        }
+    }
+
+    private func askForNewID(for folder: URL) {
+        let ids = Tool.stadiumIDs(in: folder)
+        guard ids.count == 1, let oldID = ids.first else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "That doesn't look like a stadium folder"
+            alert.informativeText = ids.isEmpty
+                ? "There's no stNNN folder inside Asset/model/bg. Choose the folder that holds \"Asset\" and \"common\"."
+                : "It holds more than one stadium (" + ids.joined(separator: ", ") + "). Choose a folder with just one."
+            alert.beginSheetModal(for: window, completionHandler: nil)
+            return
+        }
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.placeholderString = "for example st041"
+
+        let alert = NSAlert()
+        alert.messageText = "Change stadium ID"
+        alert.informativeText = "\(folder.lastPathComponent) uses \(oldID). Type the new ID below.\n\n"
+            + "A changed copy is written next to it; the original folder isn't touched."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Change ID")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self = self, response == .alertFirstButtonReturn else { return }
+            let newID = field.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
+            if !Tool.isStadiumID(newID) {
+                self.log("\"\(field.stringValue)\" isn't a stadium ID. It should look like st041.", .bad)
+            } else if newID == oldID {
+                self.log("\(folder.lastPathComponent) already uses \(newID).", .quiet)
+            } else {
+                self.runStadiumIdTool(on: folder, from: oldID, to: newID)
+            }
+        }
+    }
+
+    private func runStadiumIdTool(on folder: URL, from oldID: String, to newID: String) {
+        guard let tool = Tool.binary(named: "StadiumIdTool") else {
+            log("StadiumIdTool is missing from the app bundle. Run build-macos.sh again.", .bad)
+            return
+        }
+
+        // The tool's own default: "<stadium folder> <new id>", next to the original.
+        let output = folder.deletingLastPathComponent()
+            .appendingPathComponent(folder.lastPathComponent + " " + newID, isDirectory: true)
+
+        log("Changing \(folder.lastPathComponent) from \(oldID) to \(newID)…", .plain)
+        remaining += 1
+        updateStatus()
+
+        workQueue.async {
+            let process = Process()
+            process.executableURL = tool
+            process.arguments = [folder.path, newID, "--old", oldID]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+
+            var started = true
+            do {
+                try process.run()
+            } catch {
+                started = false
+                let message = error.localizedDescription
+                DispatchQueue.main.async { self.log("    " + message, .bad) }
+            }
+
+            if started {
+                // Pass the tool's progress on line by line while it works (a big stadium takes a while).
+                let reader = pipe.fileHandleForReading
+                var pending = ""
+                while true {
+                    let data = reader.availableData
+                    if data.isEmpty { break }
+                    pending += String(decoding: data, as: UTF8.self)
+                    while let newline = pending.firstIndex(of: "\n") {
+                        let line = String(pending[..<newline])
+                        pending = String(pending[pending.index(after: newline)...])
+                        DispatchQueue.main.async { self.logToolLine(line) }
+                    }
+                }
+                if !pending.isEmpty {
+                    let line = pending
+                    DispatchQueue.main.async { self.logToolLine(line) }
+                }
+                process.waitUntilExit()
+            }
+
+            let succeeded = started && process.terminationStatus == 0
+            DispatchQueue.main.async {
+                if succeeded {
+                    self.log("✓ \(folder.lastPathComponent)  →  \(output.lastPathComponent)", .good)
+                    self.batchFinished([output])
+                } else {
+                    self.log("✗ Changing the stadium ID failed (see above)", .bad)
+                }
+                self.remaining -= 1
+                self.updateStatus()
+            }
+        }
+    }
+
+    private func logToolLine(_ line: String) {
+        if line.trimmingCharacters(in: .whitespaces).isEmpty { return }
+        if line.hasPrefix("Error") {
+            log(line, .bad)
+        } else if line.hasPrefix("==>") {
+            log(line, .plain)
+        } else {
+            log(line, .quiet)
         }
     }
 

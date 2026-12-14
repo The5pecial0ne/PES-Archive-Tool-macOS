@@ -31,6 +31,7 @@ namespace GzsTool.Core.Fpk
         private void Read(Stream input)
         {
             ReferenceFilePath = FpkString.ReadFpkString(input);
+            ReferenceFilePath.RepairTamperedLength();
         }
 
         public void WriteFilePath(Stream output)

@@ -3,4 +3,5 @@
   <Project Path="FoxTool/FoxTool.csproj" />
   <Project Path="GzsTool.Core/GzsTool.Core.csproj" />
   <Project Path="GzsTool/GzsTool.csproj" />
+  <Project Path="StadiumIdTool/StadiumIdTool.csproj" />
 </Solution>
